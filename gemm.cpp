@@ -41,7 +41,7 @@
         }                                                                     \
         reg av[BI];                                                           \
         reg bv[BJ];                                                           \
-        for (reg k = 0; k < (N); ++k)                                         \
+        for (reg k = (N) - 1; k >= 0; --k)                                    \
         {                                                                     \
           for (reg i = 0; i < BI; ++i)                                        \
           {                                                                   \
@@ -114,7 +114,7 @@
 #define GEMM_STAGED(NAME, M, N, P, BI, BJ, BK, OFF)                           \
   void NAME(ptr_reg A, ptr_reg B, ptr_reg C, ptr_reg buffer)                  \
   {                                                                           \
-    for (reg kb = 0; kb < (N); kb += BK)                                      \
+    for (reg kb = ((N) - 1) / BK * BK; kb >= 0; kb -= BK)                     \
     {                                                                         \
       reg tk = BK;                                                            \
       if ((N) - kb < BK)                                                      \
