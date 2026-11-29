@@ -169,7 +169,65 @@
         }                                                                     \
       }                                                                       \
     }                                                                         \
-    GEMM_TAIL(M, N, P, BI, BJ)                                                \
+    GEMM_TAIL_COLS(M, N, P, BI, BJ)                                                \
+  }
+
+
+/* 剩余列的 3x2 分块：剩余列不多，逐元素算会让 B 列被反复重读，
+   用一小块寄存器分块能把 A/B 的复用率补回来。 */
+#define GEMM_TAIL_COLS(M, N, P, BI, BJ)                                       \
+  for (reg ii = 0; ii < (M / BI) * BI; ii += BI)                              \
+  {                                                                           \
+    for (reg jr = (P / BJ) * BJ; jr < P; jr += 2)                             \
+    {                                                                         \
+      reg acc2[BI * 2];                                                       \
+      for (reg t = 0; t < BI * 2; ++t)                                        \
+      {                                                                       \
+        acc2[t] = 0;                                                          \
+      }                                                                       \
+      reg av2[BI];                                                            \
+      reg bv2[2];                                                             \
+      for (reg k = 0; k < (N); ++k)                                           \
+      {                                                                       \
+        for (reg i = 0; i < BI; ++i)                                          \
+        {                                                                     \
+          av2[i] = A[(ii + i) * (N) + k];                                     \
+        }                                                                     \
+        for (reg j = 0; j < 2; ++j)                                           \
+        {                                                                     \
+          bv2[j] = B[k * (P) + jr + j];                                       \
+        }                                                                     \
+        for (reg i = 0; i < BI; ++i)                                          \
+        {                                                                     \
+          for (reg j = 0; j < 2; ++j)                                         \
+          {                                                                   \
+            acc2[i * 2 + j] += av2[i] * bv2[j];                               \
+          }                                                                   \
+        }                                                                     \
+      }                                                                       \
+      for (reg i = 0; i < BI; ++i)                                            \
+      {                                                                       \
+        for (reg j = 0; j < 2; ++j)                                           \
+        {                                                                     \
+          C[(ii + i) * (P) + jr + j] = acc2[i * 2 + j];                       \
+        }                                                                     \
+      }                                                                       \
+    }                                                                         \
+  }                                                                           \
+  /* 行方向剩余部分（保持标量） */                                             \
+  for (reg i = (M / BI) * BI; i < M; ++i)                                     \
+  {                                                                           \
+    for (reg j = 0; j < (P / BJ) * BJ; ++j)                                   \
+    {                                                                         \
+      reg s = 0;                                                              \
+      for (reg k = 0; k < (N); ++k)                                           \
+      {                                                                       \
+        reg ta = A[i * (N) + k];                                              \
+        reg tb = B[k * (P) + j];                                              \
+        s += ta * tb;                                                         \
+      }                                                                       \
+      C[i * (P) + j] = s;                                                     \
+    }                                                                         \
   }
 
 GEMM_TILED(gemm_case0, case0_m, case0_n, case0_p, 2, 2)
@@ -180,5 +238,6 @@ GEMM_TILED(gemm_case2, case2_m, case2_n, case2_p, 4, 4)
 GEMM_STAGED(gemm_case3, case3_m, case3_n, case3_p, 3, 5, 11, 5)
 
 #undef GEMM_TAIL
+#undef GEMM_TAIL_COLS
 #undef GEMM_TILED
 #undef GEMM_STAGED
