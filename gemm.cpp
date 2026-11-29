@@ -40,7 +40,6 @@
           acc[t] = 0;                                                         \
         }                                                                     \
         reg av[BI];                                                           \
-        reg bv[BJ];                                                           \
         for (reg k = (N) - 1; k >= 0; --k)                                    \
         {                                                                     \
           for (reg i = 0; i < BI; ++i)                                        \
@@ -49,13 +48,10 @@
           }                                                                   \
           for (reg j = 0; j < BJ; ++j)                                        \
           {                                                                   \
-            bv[j] = B[k * (P) + jj + j];                                      \
-          }                                                                   \
-          for (reg i = 0; i < BI; ++i)                                        \
-          {                                                                   \
-            for (reg j = 0; j < BJ; ++j)                                      \
+            reg b = B[k * (P) + jj + j];                                      \
+            for (reg i = 0; i < BI; ++i)                                      \
             {                                                                 \
-              acc[i * BJ + j] += av[i] * bv[j];                               \
+              acc[i * BJ + j] += av[i] * b;                                   \
             }                                                                 \
           }                                                                   \
         }                                                                     \
@@ -68,176 +64,188 @@
         }                                                                     \
       }                                                                       \
     }                                                                         \
-    GEMM_TAIL(M, N, P, BI, BJ)                                                \
-  }
-
-/* 边界：先补所有行的剩余列，再补剩余行的主块列，与主块不重不漏。 */
-#define GEMM_TAIL(M, N, P, BI, BJ)                                            \
-  for (reg i = 0; i < M; ++i)                                                 \
-  {                                                                           \
-    for (reg j = (P / BJ) * BJ; j < P; ++j)                                   \
+    /* 行方向剩余：逐行、按 BJ 分块 */                                         \
+    for (reg i = (M / BI) * BI; i < M; ++i)                                   \
     {                                                                         \
-      reg s = 0;                                                              \
-      for (reg k = 0; k < (N); ++k)                                           \
+      for (reg jj = 0; jj < (P / BJ) * BJ; jj += BJ)                          \
       {                                                                       \
-        reg ta = A[i * (N) + k];                                              \
-        reg tb = B[k * (P) + j];                                              \
-        s += ta * tb;                                                         \
+        reg ac2[BJ];                                                          \
+        for (reg t = 0; t < BJ; ++t)                                          \
+        {                                                                     \
+          ac2[t] = 0;                                                         \
+        }                                                                     \
+        for (reg k = (N) - 1; k >= 0; --k)                                    \
+        {                                                                     \
+          reg a2 = A[i * (N) + k];                                            \
+          for (reg j = 0; j < BJ; ++j)                                        \
+          {                                                                   \
+            reg b2 = B[k * (P) + jj + j];                                     \
+            ac2[j] += a2 * b2;                                                \
+          }                                                                   \
+        }                                                                     \
+        for (reg j = 0; j < BJ; ++j)                                          \
+        {                                                                     \
+          C[i * (P) + jj + j] = ac2[j];                                       \
+        }                                                                     \
       }                                                                       \
-      C[i * (P) + j] = s;                                                     \
-    }                                                                         \
-  }                                                                           \
-  for (reg i = (M / BI) * BI; i < M; ++i)                                     \
-  {                                                                           \
-    for (reg j = 0; j < (P / BJ) * BJ; ++j)                                   \
-    {                                                                         \
-      reg s = 0;                                                              \
-      for (reg k = 0; k < (N); ++k)                                           \
-      {                                                                       \
-        reg ta = A[i * (N) + k];                                              \
-        reg tb = B[k * (P) + j];                                              \
-        s += ta * tb;                                                         \
-      }                                                                       \
-      C[i * (P) + j] = s;                                                     \
     }                                                                         \
   }
 
 /*
- * 两级分块（只用 k 方向仍按 BK 切块来换 B 的复用）：
- *   for kb:                    把 k 切成 BK 大小的块，最后一块可能不满
- *     for jj:                  把 B[kb..kb+tk-1][jj..jj+BJ-1] 搬进 buffer
- *       for ii:                从 buffer 读 B，C 子块读旧值再累加
- * 这样一份 B 子块被所有 ii 复用（一次内存读 + 一次 buffer 写），
- * 代价是 C 每个 k 块要读一次旧值（读改写），适合 B 侧缺失占主导的 case3。
- * buffer 里从 OFF 开始放，OFF 用来让搬运起点对齐到 4 个 int（一条 line）。
+ * case3：27 x 41 x 27。行宽 41 不是 4 的倍数、且 27 不能被 4/6 整除。
+ * 主块用 4x6：C 的 24 个元素常驻寄存器，A 复用 6 次、B 复用 4 次；
+ * 用 tile 计数器 t 同时表示 (ii, jj)，省下两个循环变量寄存器。
+ * 剩余 3 行用 3x6、剩余 3 列用 3x3 分块，避免逐元素把 B 整列重读。
  */
-#define GEMM_STAGED(NAME, M, N, P, BI, BJ, BK, OFF)                           \
-  void NAME(ptr_reg A, ptr_reg B, ptr_reg C, ptr_reg buffer)                  \
-  {                                                                           \
-    for (reg kb = ((N) - 1) / BK * BK; kb >= 0; kb -= BK)                     \
-    {                                                                         \
-      reg tk = BK;                                                            \
-      if ((N) - kb < BK)                                                      \
-      {                                                                       \
-        tk = (N) - kb;                                                        \
-      }                                                                       \
-      for (reg jj = 0; jj < (P / BJ) * BJ; jj += BJ)                          \
-      {                                                                       \
-        for (reg t = 0; t < tk; ++t)                                          \
-        {                                                                     \
-          for (reg j = 0; j < BJ; ++j)                                        \
-          {                                                                   \
-            reg tmp = B[(kb + t) * (P) + jj + j];                             \
-            buffer[OFF + t * BJ + j] = tmp;                                   \
-          }                                                                   \
-        }                                                                     \
-        for (reg ii = 0; ii < (M / BI) * BI; ii += BI)                        \
-        {                                                                     \
-          reg acc[BI * BJ];                                                   \
-          for (reg t = 0; t < BI * BJ; ++t)                                   \
-          {                                                                   \
-            acc[t] = 0;                                                       \
-          }                                                                   \
-          reg av[BI];                                                         \
-          reg bv[BJ];                                                         \
-          for (reg t = 0; t < tk; ++t)                                        \
-          {                                                                   \
-            for (reg i = 0; i < BI; ++i)                                      \
-            {                                                                 \
-              av[i] = A[(ii + i) * (N) + kb + t];                             \
-            }                                                                 \
-            for (reg j = 0; j < BJ; ++j)                                      \
-            {                                                                 \
-              bv[j] = buffer[OFF + t * BJ + j];                               \
-            }                                                                 \
-            for (reg i = 0; i < BI; ++i)                                      \
-            {                                                                 \
-              for (reg j = 0; j < BJ; ++j)                                    \
-              {                                                               \
-                acc[i * BJ + j] += av[i] * bv[j];                             \
-              }                                                               \
-            }                                                                 \
-          }                                                                   \
-          for (reg i = 0; i < BI; ++i)                                        \
-          {                                                                   \
-            for (reg j = 0; j < BJ; ++j)                                      \
-            {                                                                 \
-              reg old = C[(ii + i) * (P) + jj + j];                           \
-              C[(ii + i) * (P) + jj + j] = old + acc[i * BJ + j];             \
-            }                                                                 \
-          }                                                                   \
-        }                                                                     \
-      }                                                                       \
-    }                                                                         \
-    GEMM_TAIL_COLS(M, N, P, BI, BJ)                                                \
+void gemm_case3(ptr_reg A, ptr_reg B, ptr_reg C, ptr_reg buffer)
+{
+  for (reg t = 0; t < 24; ++t)
+  {
+    reg acc[24];
+    for (reg u = 0; u < 24; ++u)
+    {
+      acc[u] = 0;
+    }
+    reg av[4];
+    for (reg k = 40; k >= 0; --k)
+    {
+      for (reg i = 0; i < 4; ++i)
+      {
+        av[i] = A[(t / 4 * 4 + i) * 41 + k];
+      }
+      {
+        reg b = B[k * 27 + t % 4 * 6 + 0];
+        for (reg i = 0; i < 4; ++i)
+        {
+          acc[i * 6 + 0] += av[i] * b;
+        }
+      }
+      {
+        reg b = B[k * 27 + t % 4 * 6 + 1];
+        for (reg i = 0; i < 4; ++i)
+        {
+          acc[i * 6 + 1] += av[i] * b;
+        }
+      }
+      {
+        reg b = B[k * 27 + t % 4 * 6 + 2];
+        for (reg i = 0; i < 4; ++i)
+        {
+          acc[i * 6 + 2] += av[i] * b;
+        }
+      }
+      {
+        reg b = B[k * 27 + t % 4 * 6 + 3];
+        for (reg i = 0; i < 4; ++i)
+        {
+          acc[i * 6 + 3] += av[i] * b;
+        }
+      }
+      {
+        reg b = B[k * 27 + t % 4 * 6 + 4];
+        for (reg i = 0; i < 4; ++i)
+        {
+          acc[i * 6 + 4] += av[i] * b;
+        }
+      }
+      {
+        reg b = B[k * 27 + t % 4 * 6 + 5];
+        for (reg i = 0; i < 4; ++i)
+        {
+          acc[i * 6 + 5] += av[i] * b;
+        }
+      }
+    }
+    for (reg i = 0; i < 4; ++i)
+    {
+      for (reg j = 0; j < 6; ++j)
+      {
+        C[(t / 4 * 4 + i) * 27 + t % 4 * 6 + j] = acc[i * 6 + j];
+      }
+    }
   }
 
-
-/* 剩余列的 3x2 分块：剩余列不多，逐元素算会让 B 列被反复重读，
-   用一小块寄存器分块能把 A/B 的复用率补回来。 */
-#define GEMM_TAIL_COLS(M, N, P, BI, BJ)                                       \
-  for (reg ii = 0; ii < (M / BI) * BI; ii += BI)                              \
-  {                                                                           \
-    for (reg jr = (P / BJ) * BJ; jr < P; jr += 2)                             \
-    {                                                                         \
-      reg acc2[BI * 2];                                                       \
-      for (reg t = 0; t < BI * 2; ++t)                                        \
-      {                                                                       \
-        acc2[t] = 0;                                                          \
-      }                                                                       \
-      reg av2[BI];                                                            \
-      reg bv2[2];                                                             \
-      for (reg k = 0; k < (N); ++k)                                           \
-      {                                                                       \
-        for (reg i = 0; i < BI; ++i)                                          \
-        {                                                                     \
-          av2[i] = A[(ii + i) * (N) + k];                                     \
-        }                                                                     \
-        for (reg j = 0; j < 2; ++j)                                           \
-        {                                                                     \
-          bv2[j] = B[k * (P) + jr + j];                                       \
-        }                                                                     \
-        for (reg i = 0; i < BI; ++i)                                          \
-        {                                                                     \
-          for (reg j = 0; j < 2; ++j)                                         \
-          {                                                                   \
-            acc2[i * 2 + j] += av2[i] * bv2[j];                               \
-          }                                                                   \
-        }                                                                     \
-      }                                                                       \
-      for (reg i = 0; i < BI; ++i)                                            \
-      {                                                                       \
-        for (reg j = 0; j < 2; ++j)                                           \
-        {                                                                     \
-          C[(ii + i) * (P) + jr + j] = acc2[i * 2 + j];                       \
-        }                                                                     \
-      }                                                                       \
-    }                                                                         \
-  }                                                                           \
-  /* 行方向剩余部分（保持标量） */                                             \
-  for (reg i = (M / BI) * BI; i < M; ++i)                                     \
-  {                                                                           \
-    for (reg j = 0; j < (P / BJ) * BJ; ++j)                                   \
-    {                                                                         \
-      reg s = 0;                                                              \
-      for (reg k = 0; k < (N); ++k)                                           \
-      {                                                                       \
-        reg ta = A[i * (N) + k];                                              \
-        reg tb = B[k * (P) + j];                                              \
-        s += ta * tb;                                                         \
-      }                                                                       \
-      C[i * (P) + j] = s;                                                     \
-    }                                                                         \
+  /* 剩余 3 行（24..26）x 0..23 列：3x6 分块 */
+  for (reg ii = 24; ii < 27; ii += 3)
+  {
+    for (reg jj = 0; jj < 24; jj += 6)
+    {
+      reg acc[18];
+      for (reg u = 0; u < 18; ++u)
+      {
+        acc[u] = 0;
+      }
+      reg av[3];
+      reg bv[6];
+      for (reg k = 40; k >= 0; --k)
+      {
+        for (reg i = 0; i < 3; ++i)
+        {
+          av[i] = A[(ii + i) * 41 + k];
+        }
+        for (reg j = 0; j < 6; ++j)
+        {
+          bv[j] = B[k * 27 + jj + j];
+        }
+        for (reg i = 0; i < 3; ++i)
+        {
+          for (reg j = 0; j < 6; ++j)
+          {
+            acc[i * 6 + j] += av[i] * bv[j];
+          }
+        }
+      }
+      for (reg i = 0; i < 3; ++i)
+      {
+        for (reg j = 0; j < 6; ++j)
+        {
+          C[(ii + i) * 27 + jj + j] = acc[i * 6 + j];
+        }
+      }
+    }
   }
+
+  /* 剩余 3 列（24..26）x 全部 27 行：3x3 分块 */
+  for (reg ii = 0; ii < 27; ii += 3)
+  {
+    reg acc[9];
+    for (reg u = 0; u < 9; ++u)
+    {
+      acc[u] = 0;
+    }
+    reg av[3];
+    reg bv[3];
+    for (reg k = 40; k >= 0; --k)
+    {
+      for (reg i = 0; i < 3; ++i)
+      {
+        av[i] = A[(ii + i) * 41 + k];
+      }
+      for (reg j = 0; j < 3; ++j)
+      {
+        bv[j] = B[k * 27 + 24 + j];
+      }
+      for (reg i = 0; i < 3; ++i)
+      {
+        for (reg j = 0; j < 3; ++j)
+        {
+          acc[i * 3 + j] += av[i] * bv[j];
+        }
+      }
+    }
+    for (reg i = 0; i < 3; ++i)
+    {
+      for (reg j = 0; j < 3; ++j)
+      {
+        C[(ii + i) * 27 + 24 + j] = acc[i * 3 + j];
+      }
+    }
+  }
+}
 
 GEMM_TILED(gemm_case0, case0_m, case0_n, case0_p, 2, 2)
 GEMM_TILED(gemm_case1, case1_m, case1_n, case1_p, 4, 4)
 GEMM_TILED(gemm_case2, case2_m, case2_n, case2_p, 4, 4)
 
-/* case3：27x41x27，buffer 起点是第 2943 个 int，偏移 5 后对齐到 line。 */
-GEMM_STAGED(gemm_case3, case3_m, case3_n, case3_p, 3, 5, 11, 5)
-
 #undef GEMM_TAIL
-#undef GEMM_TAIL_COLS
 #undef GEMM_TILED
-#undef GEMM_STAGED
